@@ -1,0 +1,60 @@
+name: megabox-monitor
+
+# 공개 저장소: 한 번 실행에 약 50분 동안 1분마다 확인, 끝나면 대기 중인 다음 실행이 바로 이어받음 (사실상 상시 감시)
+# 비공개 저장소: 무료 한도(2,000분/월) 보호를 위해 실행당 1회만 확인 (30분 간격)
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["monitor.py", ".github/workflows/monitor.yml"]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: megabox-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: megabox-state-${{ github.run_id }}
+          restore-keys: megabox-state-
+
+      - name: Detect visibility
+        id: vis
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          private=$(gh api repos/${{ github.repository }} --jq .private || echo true)
+          if [ "$private" = "false" ]; then echo "loop=50" >> "$GITHUB_OUTPUT"; else echo "loop=0" >> "$GITHUB_OUTPUT"; fi
+          echo "private=$private"
+
+      - name: Run monitor
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          MEGABOX_BRANCH_NO: ${{ vars.MEGABOX_BRANCH_NO || '0028' }}
+          MEGABOX_LOOP_MINUTES: ${{ steps.vis.outputs.loop }}
+          MEGABOX_INTERVAL_SEC: ${{ vars.MEGABOX_INTERVAL_SEC || '60' }}
+        run: python3 monitor.py
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: megabox-state-${{ github.run_id }}
