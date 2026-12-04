@@ -18,6 +18,7 @@ on:
 permissions:
   contents: read
   issues: write
+  actions: write   # 다음 실행을 이어서 띄우기 위해
 
 concurrency:
   group: megabox-monitor
@@ -65,3 +66,11 @@ jobs:
         with:
           path: state
           key: megabox-state-${{ github.run_id }}
+
+      # GitHub 예약 실행(cron)은 지연·누락이 잦아서, 공개 저장소면 끝날 때 다음 실행을 직접 띄워 상시 감시를 유지
+      # (멈추려면 Actions → megabox-monitor → ··· → Disable workflow)
+      - name: Chain next run
+        if: ${{ !cancelled() && steps.vis.outputs.loop != '0' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X POST repos/${{ github.repository }}/actions/workflows/monitor.yml/dispatches -f ref=main -f 'inputs[summary]=false'
