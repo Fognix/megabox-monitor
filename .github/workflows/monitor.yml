@@ -57,6 +57,9 @@ jobs:
           MEGABOX_LOOP_MINUTES: ${{ steps.vis.outputs.loop }}
           MEGABOX_SEND_SUMMARY: ${{ inputs.summary && '1' || '0' }}
           MEGABOX_MIN_REST: ${{ vars.MEGABOX_MIN_REST || '250' }}
+          MEGABOX_REPEAT_MIN: ${{ vars.MEGABOX_REPEAT_MIN || '5' }}
+          MEGABOX_REPEAT_MAX: ${{ vars.MEGABOX_REPEAT_MAX || '0' }}
+          MEGABOX_HEARTBEAT_HOURS: ${{ vars.MEGABOX_HEARTBEAT_HOURS || '3' }}
           MEGABOX_INTERVAL_SEC: ${{ vars.MEGABOX_INTERVAL_SEC || '60' }}
         run: python3 monitor.py
 
