@@ -40,7 +40,8 @@ MOVIES_SPEC = os.getenv(
 )
 DAYS_AHEAD = int(os.getenv("MEGABOX_DAYS_AHEAD", "35"))
 STATE_FILE = Path(os.getenv("MEGABOX_STATE_FILE", "state/megabox_state.json"))
-ALERT_ON_SEATS = os.getenv("MEGABOX_ALERT_ON_SEATS", "1") == "1"  # 매진→잔여석 알림
+ALERT_ON_SEATS = os.getenv("MEGABOX_ALERT_ON_SEATS", "1") == "1"  # 잔여석이 기준 이상으로 늘면 알림
+MIN_REST = int(os.getenv("MEGABOX_MIN_REST", "250"))  # 잔여석이 이보다 적은 회차는 표시·알림 제외
 DRY_RUN = os.getenv("MEGABOX_DRY_RUN", "0") == "1"
 
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
@@ -68,6 +69,7 @@ def parse_movies(spec: str):
 
 
 MOVIES = parse_movies(MOVIES_SPEC)
+DISPLAY = {"둠스데이": "어벤져스: 둠스데이", "듄3": "듄: 파트 3"}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -150,7 +152,8 @@ def collect(brch_no: str):
             days = {str(x.get("playDe")) for x in de if x.get("playDe")}
             if days:
                 available_days = days
-                log(f"예매 오픈된 날짜: {sorted(days)}")
+                if VERBOSE:
+                    log(f"예매 오픈된 날짜: {sorted(days)}")
         for s in mm.get("movieFormList") or []:
             if str(s.get("playDe", day)) != day:
                 continue
@@ -183,7 +186,7 @@ def send_telegram(chat: str, text: str):
     try:
         http(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
              data=urllib.parse.urlencode({
-                 "chat_id": chat, "text": text[:4000],
+                 "chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
                  "disable_web_page_preview": "true"}).encode(),
              method="POST", retries=2)
         log("telegram 전송 완료")
@@ -226,8 +229,47 @@ def fmt(slot) -> str:
             f"{slot['screen']} {slot.get('kind') or ''} {seats}").strip()
 
 
+def rest_of(slot) -> int:
+    try:
+        return int(slot.get("rest") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def render(slots: dict, new: set, grown: set = frozenset()) -> str:
+    """영화별로 나눠 회차 목록을 텔레그램 HTML 로 만든다. 새 회차는 🆕, 잔여석 증가는 💺 + 굵게."""
+    e = htmllib.escape
+    out = []
+    for name, _ in MOVIES:
+        rows = sorted(((k, v) for k, v in slots.items() if v["movie"] == name),
+                      key=lambda kv: (kv[1]["date"], kv[1]["start"] or ""))
+        title = DISPLAY.get(name) or (rows[0][1].get("movieNm") if rows else name)
+        out.append(f"🎬 <b>{e(title or name)}</b>  ({len(rows)}회)")
+        if not rows:
+            out.append(f"  잔여 {MIN_REST}석 이상 회차 없음")
+        for k, v in rows:
+            d = dt.datetime.strptime(v["date"], "%Y%m%d")
+            line = (f"{d:%m/%d}({'월화수목금토일'[d.weekday()]}) {v['start']}~{v['end']} "
+                    f"· {v['rest']}/{v['total']}석")
+            if k in new:
+                out.append(f"🆕 <b><u>{e(line)}</u></b>  ← 새 회차")
+            elif k in grown:
+                out.append(f"💺 <b>{e(line)}</b>  ← 잔여석 증가")
+            else:
+                out.append(f"▫️ {e(line)}")
+        out.append("")
+    return "\n".join(out).strip()
+
+
+def plain(html_text: str) -> str:
+    return htmllib.unescape(re.sub(r"<[^>]+>", "", html_text))
+
+
 def notify(title: str, body: str):
+    """body 는 텔레그램 HTML. 다른 채널에는 태그를 지운 평문을 보낸다."""
     link = f"{BASE}/theater/time?brchNo={BRANCH_NO_RESOLVED}"
+    html_body = body
+    body = plain(body)
     log(f"\n=== 알림 ===\n{title}\n{body}\n")
     if DRY_RUN:
         return
@@ -245,7 +287,8 @@ def notify(title: str, body: str):
         if not chats:
             log("telegram: 보낼 채팅이 없습니다. 봇에게 /start 를 먼저 보내세요.")
         for chat in chats:
-            send_telegram(chat, f"{title}\n\n{body}\n\n예매: {link}")
+            send_telegram(chat, f"<b>{htmllib.escape(title)}</b>\n\n{html_body}\n\n"
+                                f'<a href="{link}">예매하러 가기</a>')
     if GITHUB_ISSUE_ALERT and GITHUB_TOKEN and GITHUB_REPO:
         try:
             http(f"https://api.github.com/repos/{GITHUB_REPO}/issues",
@@ -262,6 +305,7 @@ def notify(title: str, body: str):
 # ---------------------------------------------------------------- main
 BRANCH_NO_RESOLVED = BRANCH_NO
 VERBOSE = True
+SEND_SUMMARY = os.getenv("MEGABOX_SEND_SUMMARY", "0") == "1"  # 실행 시 현재 목록 1회 전송
 
 
 def main() -> int:
@@ -288,7 +332,7 @@ def main() -> int:
 
 
 def check_once() -> int:
-    global VERBOSE
+    global VERBOSE, SEND_SUMMARY
     log(f"지점: {BRANCH_NAME} (brchNo={BRANCH_NO_RESOLVED}), 특별관 키워드: {SCREEN_KEYWORDS}, "
         f"영화: {[n for n, _ in MOVIES]}")
 
@@ -302,6 +346,7 @@ def check_once() -> int:
         for t in sorted(seen_titles, key=str):
             log("  ", t)
 
+    eligible = {k: v for k, v in found.items() if rest_of(v) >= MIN_REST}
     first_run = not STATE_FILE.exists()
     prev = json.loads(STATE_FILE.read_text()) if not first_run else {"slots": {}}
     prev_slots = prev.get("slots", {})
@@ -311,39 +356,33 @@ def check_once() -> int:
         known = set(prev.get("telegram_chats", []))
         for chat in telegram_chats():
             if chat not in known:
-                cur = sorted(found.values(), key=lambda v: (v['date'], v['start'] or ''))
-                send_telegram(chat, "✅ 메가박스 돌비시네마 알림 구독 완료\n"
-                              f"{BRANCH_NAME} · {', '.join(n for n, _ in MOVIES)}\n"
-                              "새 회차가 열리거나 매진 회차에 잔여석이 생기면 알려드릴게요.\n\n"
-                              f"현재 열린 회차 {len(cur)}개:\n" + "\n".join(fmt(v) for v in cur))
+                send_telegram(chat, "✅ <b>메가박스 돌비시네마 알림 구독 완료</b>\n"
+                              f"{BRANCH_NAME} · 잔여 {MIN_REST}석 이상 회차만 표시\n\n"
+                              + render(eligible, set()))
 
-    new = [found[k] for k in found if k not in prev_slots]
-    reopened = []
+    new = {k for k in eligible if k not in prev_slots}
+    grown = set()  # 기존 회차인데 잔여석이 기준 미만 → 이상으로 늘어난 것
     if ALERT_ON_SEATS:
-        for k, v in found.items():
-            p = prev_slots.get(k)
-            if p and (p.get("rest") in (0, "0")) and str(v.get("rest") or "0") not in ("0", ""):
-                reopened.append(v)
+        grown = {k for k in eligible
+                 if k in prev_slots and rest_of(prev_slots[k]) < MIN_REST}
 
+    if SEND_SUMMARY:
+        SEND_SUMMARY = False
+        notify(f"📋 현재 돌비시네마 회차 (잔여 {MIN_REST}석 이상)", render(eligible, set()))
     if first_run and os.getenv("MEGABOX_ALERT_ON_FIRST_RUN", "0") != "1":
         log(f"첫 실행: 기존 회차 {len(found)}개를 기준선으로 저장 (알림 생략)")
-        if found and not (TELEGRAM_TOKEN and not TELEGRAM_CHAT_ID):  # 자동 구독 모드는 환영 메시지로 대체
-            notify("메가박스 모니터 시작",
-                   f"현재 열려 있는 회차 {len(found)}개:\n" +
-                   "\n".join(fmt(v) for v in sorted(found.values(), key=lambda v: (v['date'], v['start'] or ''))))
+    elif new or grown:
+        movies = sorted({eligible[k]["movie"] for k in new | grown},
+                        key=[n for n, _ in MOVIES].index)
+        if new:
+            title = f"🆕 {', '.join(movies)} 돌비시네마 새 회차 {len(new)}개 오픈!"
+        else:
+            title = f"💺 {', '.join(movies)} 잔여 {MIN_REST}석 이상 회차 {len(grown)}개 생김"
+        if new and grown:
+            title += f" (+잔여석 증가 {len(grown)}개)"
+        notify(title, render(eligible, new, grown))
     else:
-        by_movie = {}
-        for v in new:
-            by_movie.setdefault(v["movie"], []).append(v)
-        for movie, slots in by_movie.items():
-            slots.sort(key=lambda v: (v["date"], v["start"] or ""))
-            notify(f"🎬 {movie} 돌비시네마 새 회차 {len(slots)}개 오픈!",
-                   "\n".join(fmt(v) for v in slots))
-        if reopened:
-            notify(f"💺 매진 회차에 잔여석 발생 ({len(reopened)}개)",
-                   "\n".join(fmt(v) for v in reopened))
-        if not new and not reopened:
-            log("변화 없음")
+        log("변화 없음")
 
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps({

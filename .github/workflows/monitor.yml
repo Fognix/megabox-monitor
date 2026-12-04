@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      summary:
+        description: "시작할 때 현재 회차 목록을 텔레그램으로 보내기"
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths: ["monitor.py", ".github/workflows/monitor.yml"]
@@ -49,6 +54,8 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           MEGABOX_BRANCH_NO: ${{ vars.MEGABOX_BRANCH_NO || '0028' }}
           MEGABOX_LOOP_MINUTES: ${{ steps.vis.outputs.loop }}
+          MEGABOX_SEND_SUMMARY: ${{ inputs.summary && '1' || '0' }}
+          MEGABOX_MIN_REST: ${{ vars.MEGABOX_MIN_REST || '250' }}
           MEGABOX_INTERVAL_SEC: ${{ vars.MEGABOX_INTERVAL_SEC || '60' }}
         run: python3 monitor.py
 
