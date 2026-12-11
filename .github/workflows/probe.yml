@@ -1,0 +1,19 @@
+name: probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+          curl -s ifconfig.me; echo
+          for u in https://www.megabox.co.kr/ https://www.megabox.co.kr/theater/list https://www.google.com/; do
+            curl -s -o /dev/null -m 20 -A "$UA" -w "$u -> %{http_code} %{time_total}s\n" "$u" || echo "$u -> FAIL $?"
+          done
+          D=$(TZ=Asia/Seoul date +%Y%m%d)
+          curl -s -m 25 -A "$UA" -H 'Content-Type: application/json;charset=UTF-8' -H 'X-Requested-With: XMLHttpRequest' \
+            -H 'Referer: https://www.megabox.co.kr/theater/time?brchNo=0028' \
+            -d "{\"masterType\":\"brch\",\"detailType\":\"area\",\"brchNo\":\"0028\",\"brchNo1\":\"0028\",\"firstAt\":\"N\",\"crtDe\":\"$D\",\"playDe\":\"$D\"}" \
+            -w "\nschedule -> %{http_code} %{time_total}s\n" https://www.megabox.co.kr/on/oh/ohc/Brch/schedulePage.do | tail -c 300 || echo "schedule FAIL $?"
+          getent hosts www.megabox.co.kr
