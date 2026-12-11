@@ -195,6 +195,9 @@ def load_state() -> dict:
     st.setdefault("telegram_chats", [])
     st.setdefault("tg_offset", 0)
     st.setdefault("pending", {})      # chat -> 확인 안 한 알림
+    if TELEGRAM_CHAT_ID:
+        allowed = set(chats_of(st))
+        st["pending"] = {chat: pending for chat, pending in st["pending"].items() if chat in allowed}
     st.setdefault("stats", {"checks": 0, "errors": 0, "last_hb": 0})
     return st
 
@@ -334,21 +337,29 @@ def poll_telegram(st: dict, eligible: dict):
         params["offset"] = st["tg_offset"] + 1
     # 이전 버전 상태에서 처음 넘어올 때는 쌓인 옛 메시지에 답하지 않는다
     catch_up = not st["tg_offset"] and bool(st["telegram_chats"])
+    allowed = set(chats_of(st)) if TELEGRAM_CHAT_ID else None
     for u in tg("getUpdates", **params) or []:
         st["tg_offset"] = max(st["tg_offset"], u.get("update_id", 0))
         cq = u.get("callback_query")
         if cq:
             chat = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
+            if allowed is not None and chat not in allowed:
+                continue
             done = ack(st, chat)
             tg("answerCallbackQuery", callback_query_id=cq["id"],
                text="확인했어요. 반복 알림을 멈춥니다." if done else "이미 확인된 알림이에요.")
             continue
         msg = u.get("message") or {}
         chat_obj = msg.get("chat") or {}
-        if chat_obj.get("type") != "private":
+        chat = str(chat_obj.get("id", ""))
+        if allowed is not None:
+            if chat not in allowed:
+                continue
+        elif chat_obj.get("type") != "private":
             continue
-        chat = str(chat_obj.get("id"))
         text = (msg.get("text") or "").strip().lower()
+        if chat_obj.get("type") != "private" and not text.startswith(("/start", "/status", "/list", "/ok")):
+            continue
         if not TELEGRAM_CHAT_ID and chat not in st["telegram_chats"]:
             st["telegram_chats"].append(chat)
             log("telegram: 새 구독 채팅 등록")
