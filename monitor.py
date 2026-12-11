@@ -174,7 +174,7 @@ def collect(brch_no: str):
                 "rest": s.get("restSeatCnt"),
                 "total": s.get("totSeatCnt"),
             }
-        time.sleep(0.4)
+        time.sleep(1.0)
     return found, seen_titles
 
 
@@ -306,6 +306,11 @@ def status_text(st: dict, eligible: dict) -> str:
     counts = " · ".join(f"{n} {sum(1 for v in eligible.values() if v['movie'] == n)}회"
                         for n, _ in MOVIES)
     pend = st["pending"]
+    if st.get("down"):
+        since = dt.datetime.fromisoformat(st["down"]["since"])
+        return (f"🔴 <b>메가박스 접속 장애</b> · {since:%m/%d %H:%M}부터\n"
+                "자동 재시도 중 (실패가 이어지면 최대 10분 간격)\n"
+                f"확인 안 한 알림: {'있음 🔔' if pend else '없음'}")
     return (f"🟢 <b>감시 중</b> · {now_kst():%m/%d %H:%M} 기준\n"
             f"약 {INTERVAL_SEC}초마다 확인 · 최근 확인 {s.get('checks', 0)}회 · 오류 {s.get('errors', 0)}회\n"
             f"잔여 {MIN_REST}석 이상: {counts}\n"
@@ -455,26 +460,56 @@ def main() -> int:
         log(f"\n##### 확인 #{n} {now_kst():%H:%M:%S}")
         try:
             check_once()
-            if fails >= ERROR_ALERT_AFTER:
-                st = load_state()
-                for chat in chats_of(st):
-                    tg_send(chat, "✅ 메가박스 조회가 다시 정상으로 돌아왔어요.")
+            recovered()  # 이전 실행에서 이어진 장애도 여기서 해제
             fails = 0
         except Exception as e:  # noqa: BLE001  일시 오류는 다음 주기에 재시도
             fails += 1
             log("확인 실패:", e)
-            st = load_state()
-            st["stats"]["errors"] = st["stats"].get("errors", 0) + 1
-            save_state(st)
-            if fails == ERROR_ALERT_AFTER:
-                for chat in chats_of(st):
-                    tg_send(chat, f"⚠️ 메가박스 조회가 {fails}번 연속 실패했어요. 계속 재시도 중입니다.\n"
-                                  f"<code>{htmllib.escape(str(e))[:300]}</code>")
-            if fails >= 10:
-                raise
-        if time.time() + INTERVAL_SEC > deadline:
+            on_failure(fails, e)
+        # 실패가 이어지면 요청 간격을 늘린다 (최대 10분): 차단·과부하 시 부담을 줄이기 위해
+        wait = INTERVAL_SEC if not fails else min(INTERVAL_SEC * 2 ** min(fails, 4), 600)
+        if time.time() + wait > deadline:
             return 0
-        time.sleep(INTERVAL_SEC)
+        time.sleep(wait)
+
+
+DOWN_REMIND_HOURS = float(os.getenv("MEGABOX_DOWN_REMIND_HOURS", "6"))
+
+
+def on_failure(fails: int, err: Exception):
+    """조회 실패: 텔레그램 명령·반복 알림은 계속 처리하고, 오류 알림은 장애당 1회 (+N시간마다 리마인드)."""
+    st = load_state()
+    st["stats"]["errors"] = st["stats"].get("errors", 0) + 1
+    down = st.setdefault("down", {})
+    down.setdefault("since", now_kst().isoformat())
+    down["err"] = str(err)[:200]
+    eligible = {k: v for k, v in st["slots"].items() if rest_of(v) >= MIN_REST}
+    poll_telegram(st, eligible)
+    repeat_pending(st)
+    first = fails >= ERROR_ALERT_AFTER and not down.get("alerted")
+    remind = down.get("alerted") and time.time() - down.get("last_alert", 0) >= DOWN_REMIND_HOURS * 3600
+    if first or remind:
+        since = dt.datetime.fromisoformat(down["since"])
+        for chat in chats_of(st):
+            tg_send(chat, f"⚠️ <b>메가박스 접속 장애</b> ({since:%m/%d %H:%M}부터)\n"
+                          "메가박스가 응답하지 않아 감시를 못 하고 있어요. 자동으로 계속 재시도하고, "
+                          "복구되면 알려드릴게요.\n"
+                          f"<code>{htmllib.escape(down['err'])}</code>",
+                    silent=bool(remind))
+        down["alerted"] = True
+        down["last_alert"] = time.time()
+    save_state(st)
+
+
+def recovered():
+    st = load_state()
+    down = st.pop("down", None)
+    if down and down.get("alerted"):
+        since = dt.datetime.fromisoformat(down["since"])
+        mins = int((now_kst() - since).total_seconds() // 60)
+        for chat in chats_of(st):
+            tg_send(chat, f"✅ 메가박스 접속이 복구됐어요. 감시를 다시 시작합니다. (장애 {mins // 60}시간 {mins % 60}분)")
+    save_state(st)
 
 
 def check_once() -> int:
